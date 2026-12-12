@@ -48,7 +48,8 @@ class CoverageRecoveryTest(unittest.TestCase):
             scene = {"id": "P0001", "file": "P0001.png"}
             verdict = folder / "auditoria-visual" / bound / "dictamen.json"
 
-            def fake_review(client, base, entry, source, rendered):
+            def fake_review(client, base, entry, source, rendered, *, corpus_path):
+                self.assertEqual(corpus_path, recovery.PUBLIC_SELECTION / "ejemplo/corpus.json")
                 self.assertEqual(entry, {"id": "ejemplo", "source_sha256": "original-sha"})
                 self.assertEqual((base, rendered), (folder, scene))
                 verdict.parent.mkdir(parents=True)

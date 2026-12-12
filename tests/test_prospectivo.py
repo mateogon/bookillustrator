@@ -130,9 +130,10 @@ class ProspectiveCutTest(TestCase):
             pid = re.search(r"P\d+", parts[-1]["text"])[0]
             claim = {"text": "A closed box", "evidence": [dict(id=pid, quote="The box is closed.")]}
             self.assertNotIn("Reveal in the heading", "".join(p["text"] for p in parts))
-            if schema == seleccion.DRAFT_SCHEMA:
+            if schema == seleccion.SCENE_DRAFT_SCHEMA:
                 self.assertIn("Escribe la ficha en inglés", rules)
                 return {"data": dict(omit=False, omission={"text": "", "evidence": []}, title="Closed Box",
+                                     scene_context=[dict(claim, kind="utileria")], context_needs_earlier=False,
                                      core=claim, contribution="Clarifies the box's condition.", accessories=[])}
             if pid == "P0001":
                 return {"data": {**opportunity(pid, "The box is closed."), "reason": ""}}
@@ -162,7 +163,7 @@ class ProspectiveCutTest(TestCase):
             with patch.object(seleccion.api, "structured", side_effect=responses), patch.object(
                 seleccion.api, "decisions", side_effect=decisions,
             ):
-                seleccion.run(slug, "fake", 1, output=public, interval=4, content_mode=True, prospective=True)
+                seleccion.run(slug, "fake", 1, output=public, interval=4, content_mode=True, prospective=True, edition=catalog[slug])
             with patch.object(muestras, "run", side_effect=sample_provider), patch.object(
                 muestras, "PUBLIC_SELECTION", public,
             ), patch.object(muestras, "public_catalog", return_value=catalog):
@@ -183,6 +184,7 @@ class ProspectiveCutTest(TestCase):
             [scene] = manifest["editions"][0]["scenes"]
             self.assertEqual((scene["id"], scene["title"], scene["description"]),
                              ("P0001", "Closed Box", "A closed box"))
+            self.assertEqual(scene["scene_context"][0]["text"], "A closed box")
             self.assertNotIn("visual_review", scene)
 
     def test_public_image_status_omits_only_definitive_content_rejections(self):

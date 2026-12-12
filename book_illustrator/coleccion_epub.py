@@ -1,4 +1,4 @@
-"""Export the selected illustrations into the twelve reviewed Spanish EPUB editions."""
+"""Resolve reading anchors and package illustrated editions."""
 
 from collections import defaultdict
 from copy import copy
@@ -12,6 +12,7 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 from PIL import Image
 
+from book_illustrator.runtime import ROOT
 from book_illustrator.coleccion import edition_path
 from book_illustrator.epub import (
     DC, NCX, OPF, PREFIX, STYLES, XHTML, append, eink_jpeg, make_notes, navigation_list,
@@ -108,6 +109,47 @@ def anchor(body, row):
     if " ".join(raw[:offset].split()) != clean[:part["text_end"]]:
         raise ValueError(f"{row['id']}: no se pudo localizar el final exacto de la cita.")
     return node, offset, True
+
+
+def review_anchors(corpus, cuts):
+    """Resolve offsets for selected cuts; early corpora recorded only paragraph ordinals."""
+    rows = {row["id"]: row for row in corpus["paragraphs"] if row["id"] in cuts}
+    unresolved = [row for row in rows.values() if "xhtml_path" not in row]
+    if not unresolved:
+        return rows
+    source = ROOT / corpus["source"]
+    if sha256(source.read_bytes()) != corpus["source_sha256"]:
+        raise ValueError("La fuente del corpus cambió antes de resolver los cortes XHTML.")
+    documents = {}
+    with ZipFile(source) as book:
+        for row in unresolved:
+            chapter = row["source_xhtml"]
+            if chapter not in documents:
+                [body] = read_xhtml(book.read(chapter)).getElementsByTagNameNS(XHTML, "body")
+                documents[chapter] = body, body.getElementsByTagNameNS(XHTML, "p")
+            body, nodes = documents[chapter]
+            lines = row["text"].splitlines()
+            end = row["last_xhtml_p"]
+            if not 0 <= end - len(lines) < end <= len(nodes):
+                raise ValueError(f"{row['id']}: párrafo XHTML fuera de rango.")
+            parts = []
+            for node, line in zip(nodes[end - len(lines):end], lines, strict=True):
+                clean = " ".join("".join(text for _, text in text_nodes(node)).split())
+                if clean != " ".join(line.split()):
+                    raise ValueError(f"{row['id']}: el ordinal no coincide con el texto del corpus.")
+                path = []
+                current = node
+                while current is not body:
+                    path.append(elements(current.parentNode).index(current))
+                    current = current.parentNode
+                parts.append(dict(source_xhtml=chapter, xhtml_path=path[::-1], xhtml_tag="p",
+                                  text_start=0, text_end=len(clean), xhtml_text_length=len(clean)))
+            updated = {**row, **parts[-1], "text": " ".join(row["text"].split())}
+            if len(parts) > 1:
+                updated["source_parts"] = parts
+            anchor(body, updated)
+            rows[row["id"]] = updated
+    return rows
 
 
 def split_paragraph(paragraph, offset):

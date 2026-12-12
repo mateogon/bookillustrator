@@ -1,4 +1,4 @@
-"""Run the prospective Luna comparison and resume from immutable API receipts."""
+"""Run the prospective comparison and resume from immutable API receipts."""
 
 from bisect import bisect_left
 from collections import Counter, defaultdict
@@ -14,9 +14,11 @@ import time
 
 from book_illustrator import api
 from book_illustrator import contenido as content_gate
+from book_illustrator import contexto_escena
 from book_illustrator import corte
+from book_illustrator.corpus import page_map
 from book_illustrator.runtime import RATES, WRITER, digest, segmented_input
-from book_illustrator.runtime import ROOT, read_json, save_json, utc_now
+from book_illustrator.runtime import ROOT, numbered, read_json, save_json, utc_now
 from book_illustrator.audit_rules import AUDIT_PASS, AUDIT_QUESTIONS, AUDIT_RULES
 from book_illustrator.pacing import MAX_GAP, MIN_GAP, cadence, slots
 from book_illustrator.tiempos import detection_summary
@@ -25,6 +27,14 @@ OUT = ROOT / "outputs" / "validacion"
 COLLECTION = ROOT / "outputs" / "coleccion"
 CORE_PAGES, OFFSET, HALO, INTERVAL = 6, 3, 1, 6
 PROSPECTIVE_VERSION = "exact-cut-v2"
+
+LUNA_DRAFT = "luna-production"
+R3_DRAFT = "sol-nuevo-relectura"
+R3_MODEL = "gpt-6.2-sol"
+R3_MAX_OUTPUT_TOKENS = 4096
+R3_RULES = 'Prioridad al cerrar la ficha. Fija el gesto, la acción o el estado que se ve en el instante exacto del corte. A partir del prefijo, identifica uno o dos atributos concretos sin los que un ilustrador podría dibujar mal ese motivo: por ejemplo, qué persona actúa, qué edad muestra, dónde está o en qué posición queda. Cuando el pasaje los fija, inclúyelos explícitamente en el núcleo o scene_context con sus citas. Mantén separado lo que solo sirve de ambientación o fondo opcional. Si falta certeza sobre un atributo, deja indeterminado ese rasgo y conserva el motivo visible cuando el encuadre lo permita.'
+R3_REREAD = '\n\nRelectura literal de hasta los tres últimos párrafos ya leídos. El corte sigue siendo el mismo.\n\n'
+R3_RATES = (2, 0.10, 2.50, 10)
 STRING = {"type": "string"}
 QUOTATION = api._object({"id": STRING, "quote": STRING})
 CLAIM = api._object({"text": STRING, "evidence": {"type": "array", "items": QUOTATION, "maxItems": 3}})
@@ -60,6 +70,11 @@ DRAFT_SCHEMA = api._object({
     "core": CLAIM, "contribution": STRING,
     "accessories": {"type": "array", "items": CLAIM, "maxItems": 2},
 })
+SCENE_DRAFT_SCHEMA = api._object({**DRAFT_SCHEMA["properties"], "scene_context": {
+    "type": "array", "maxItems": contexto_escena.MAX_FACTS, "items": api._object({
+        **CLAIM["properties"], "kind": {"type": "string", "enum": list(contexto_escena.KINDS)},
+    }),
+}, "context_needs_earlier": {"type": "boolean"}})
 QUESTIONS = [
     {"name": name, "type": "predicate", "instructions": question}
     for name, question in AUDIT_QUESTIONS.items()
@@ -76,22 +91,49 @@ def drafter_input(paragraphs, cutoff, boundaries):
     return segmented_input(paragraphs, cutoff, boundaries, f"\n\nPárrafo de corte: {target}.")
 
 
+def narrative_view(corpus):
+    """Strip structural rows before any window, citation lookup or density calculation."""
+    rows = corpus["paragraphs"]
+    if all(row.get("eligible", True) for row in rows):
+        return rows, corpus["segments"]
+
+    # A chapter wrapper can precede its children while containing the entire ending.
+    # Preserve source IDs and the original snapshot used by XHTML anchors and receipts.
+    positions = {row["id"]: i for i, row in enumerate(rows)}
+    paragraphs, segments = [], []
+    next_start = 0
+    for segment in corpus["segments"]:
+        start, stop = positions[segment["start"]], positions[segment["end"]] + 1
+        if start != next_start or stop <= start:
+            raise ValueError("Los segmentos originales no son contiguos.")
+        next_start = stop
+        prose = [row for row in rows[start:stop] if row.get("eligible", True)]
+        if prose:
+            segments.append(dict(id=segment["id"], start=prose[0]["id"], end=prose[-1]["id"]))
+            paragraphs.extend(prose)
+    if not paragraphs or next_start != len(rows) or len(positions) != len(rows):
+        raise ValueError("Corpus sin prosa válida, con identificadores repetidos o sin cobertura completa.")
+    pages = page_map(paragraphs)
+    return [dict(row, page=pages[row["id"]]) for row in paragraphs], segments
+
+
 def work_context(path):
     snapshot = path.read_bytes()
     corpus = json.loads(snapshot)
-    paragraphs = corpus["paragraphs"]
+    paragraphs, segments = narrative_view(corpus)
     position = {row["id"]: i for i, row in enumerate(paragraphs)}
     pages = [row["page"] for row in paragraphs]
     assert pages == sorted(pages) and set(pages) == set(range(1, pages[-1] + 1))
     assert len(position) == len(paragraphs) and all(row["text"].strip() for row in paragraphs)
     scopes = []
-    for segment in corpus["segments"]:
+    for segment in segments:
         a, b = position[segment["start"]], position[segment["end"]] + 1
         assert a == (scopes[-1][-1] if scopes else 0) and a < b
         scopes.append((segment["id"], a, b))
     assert scopes[-1][-1] == len(paragraphs)
     segment_at = {i: name for name, a, b in scopes for i in range(a, b)}
     return {"path": path, "snapshot": snapshot, "paragraphs": paragraphs, "position": position,
+            "excluded_rows": len(corpus["paragraphs"]) - len(paragraphs),
             "pages": pages, "scopes": scopes, "segment_at": segment_at,
             "boundaries": prefix_boundaries(paragraphs), "language": corpus.get("language", "es")}
 
@@ -124,27 +166,43 @@ def discovery_blocks(ctx):
     return blocks
 
 
-def phase_call(root, key, phase, inputs, *, schema=None, rules=None, model=WRITER, questions=QUESTIONS, anonymous=False):
+def phase_call(root, key, phase, inputs, *, schema=None, rules=None, model=WRITER, questions=QUESTIONS, anonymous=False,
+               max_output_tokens=None):
     protocol = "responses" if schema else "decisions"
     derived = root.name == "contenido"
     book_root = root.parent if derived else root
     book = book_root.name
     cache_key = corte.anonymous_cache_key(inputs, protocol) if anonymous else f"book-validation-{book}-{protocol}"
-    protocol_sha256 = digest([inputs, schema, rules, questions if not schema else None])
+    request = [inputs, schema, rules, questions if not schema else None]
+    if max_output_tokens is not None:
+        request.append({"max_output_tokens": max_output_tokens})
+    protocol_sha256 = digest(request)
     payload = [protocol, phase, model, protocol_sha256, cache_key]
     fingerprint = digest(payload)
     path = root / "llamadas" / f"{fingerprint}.json"
     receipt = {"fingerprint": fingerprint, "endpoint": protocol, "phase": phase,
                "model_requested": model, "protocol_sha256": protocol_sha256,
                "prompt_cache_key": cache_key}
+    if max_output_tokens is not None:
+        receipt["max_output_tokens"] = max_output_tokens
     sources = []
     if phase in ("detect", "draft", "gap_detect", "gap_draft"):
         peer = (book_root if derived else book_root / "contenido") / "llamadas" / path.name
         # Keep the original preference for historical receipts if both variants already ran.
         sources.extend((peer, path) if derived else (path, peer))
+    legacy_detection = None
+    suffix = "-contexto-v1"
+    collection = book_root.parent
+    if anonymous and schema == PROSPECTIVE_DETECT_SCHEMA and phase in ("detect", "gap_detect") and collection.name.endswith(suffix):
+        earlier = collection.with_name(collection.name.removesuffix(suffix)) / book
+        legacy_detection = (earlier / "contenido" if derived else earlier) / "llamadas" / path.name
 
     def use_receipt():
         candidates = [read_json(source) for source in sources if source.is_file()]
+        if legacy_detection is not None and legacy_detection.is_file():
+            replay = read_json(legacy_detection)
+            if isinstance(replay, dict) and all(replay.get(field) == value for field, value in receipt.items()):
+                candidates.append({**replay, "cache_source": "previous_prospective_selection"})
         for old in candidates:
             if old.get("status") == "completed":
                 return old
@@ -172,7 +230,7 @@ def request_or_replay(path, receipt, key, inputs, schema, rules, questions):
             return old
         receipt["prior_attempts"] = [*old.pop("prior_attempts", []), old]
     if key is None:
-        raise RuntimeError(f"Falta el recibo {receipt['phase']} {receipt['fingerprint']}; run without --cache-only to request it.")
+        raise RuntimeError(f"Falta el recibo {receipt['phase']} {receipt['fingerprint']}; ejecuta sin --solo-cache.")
     # A lost response can be billed. The reservation prevents silently paying twice.
     receipt["started_at"] = utc_now()
     save_json(path, {**receipt, "status": "unconfirmed"})
@@ -180,7 +238,8 @@ def request_or_replay(path, receipt, key, inputs, schema, rules, questions):
     model, cache_key = receipt["model_requested"], receipt["prompt_cache_key"]
     try:
         if schema:
-            response = api.structured(key, model, rules, inputs, schema, cache_key=cache_key)
+            options = {"max_output_tokens": receipt["max_output_tokens"]} if "max_output_tokens" in receipt else {}
+            response = api.structured(key, model, rules, inputs, schema, cache_key=cache_key, **options)
         else:
             raw = api.decisions(key, model, inputs, questions, cache_key=cache_key)
             answers = raw.get("answers", [])
@@ -225,17 +284,18 @@ def explicit_anchor(value):
     return ids.pop() if len(ids) == 1 else value
 
 
-def read_scope(ctx, pid):
+def read_scope(ctx, pid, *, extended=False):
     cutoff = ctx["position"][pid] + 1
     boundaries = ctx["boundaries"]
-    # Five preceding cache segments keep a long novel inside a bounded reading window.
+    # An unresolved material detail may need an earlier description within this bounded reading prefix.
     count = bisect_left(boundaries, cutoff)
-    start = boundaries[count - 5] if ctx.get("prospective") and count >= 5 else 0
+    segments = 10 if extended else 5
+    start = boundaries[count - segments] if ctx.get("prospective") and count >= segments else 0
     return start, cutoff
 
 
-def cut_input(ctx, pid, purpose):
-    start, cutoff = read_scope(ctx, pid)
+def cut_input(ctx, pid, purpose, *, extended=False):
+    start, cutoff = read_scope(ctx, pid, extended=extended)
     return corte.reading_prefix(ctx["paragraphs"], cutoff, ctx["boundaries"], purpose, start=start)
 
 
@@ -243,16 +303,26 @@ def english_metadata(ctx):
     return ctx.get("language", "es").lower().split("-")[0] == "en"
 
 
+def scene_rules(ctx, rules):
+    if ctx.get("scene_context"):
+        rules += "\n" + contexto_escena.RULES
+        if ctx.get("subject_check"):
+            rules += "\n" + contexto_escena.SUBJECT_RULES
+    return rules
+
+
 def draft_rules(ctx):
+    rules = DRAFT_RULES
     if english_metadata(ctx):
-        return DRAFT_RULES.replace("Escribe en español.", "Escribe la ficha en inglés. Conserva las citas literales.")
-    return DRAFT_RULES
+        rules = rules.replace("Escribe en español.", "Escribe la ficha en inglés. Conserva las citas literales.")
+    return scene_rules(ctx, rules)
 
 
 def adapt_rules(ctx):
     rule = ("Escribe la ficha adaptada en inglés. Conserva las citas literales." if english_metadata(ctx)
             else "Escribe la ficha adaptada en español. Conserva las citas literales.")
-    return f"{content_gate.ADAPT_RULES}\n{rule}"
+    rules = f"{content_gate.ADAPT_RULES}\n{rule}"
+    return scene_rules(ctx, rules)
 
 
 def prospective_detection_input(ctx, pid):
@@ -367,12 +437,17 @@ def detector(root, key, ctx, block, *, allowed=None):
     return result, receipt
 
 
-def make_card(raw, ctx, pid):
-    lower, after = read_scope(ctx, pid)
+def make_card(raw, ctx, pid, *, extended=False):
+    lower, after = read_scope(ctx, pid, extended=extended)
     upper = after - 1
-    if raw["omit"]:
+    if raw["omit"] or raw.get("context_needs_earlier"):
         skipped = omission(raw["omission"], ctx, lower, upper, "omission")
-        status = "omision_sin_justificacion_valida" if ctx.get("prospective") and not skipped["valid"] else "omitida"
+        if raw.get("context_needs_earlier") and skipped["valid"]:
+            status = "contexto_material_pendiente"
+        elif ctx.get("prospective") and not skipped["valid"]:
+            status = "omision_sin_justificacion_valida"
+        else:
+            status = "omitida"
         return {"draft_status": status, "brief": None, "omission": skipped}
     core = raw["core"]["text"].strip()
     core_evidence, invalid = citation_check(raw["core"]["evidence"], ctx, lower, upper, "core")
@@ -392,17 +467,47 @@ def make_card(raw, ctx, pid):
                                       "kept": kept})
         if kept:
             result["evidence"].extend(evidence)
+    if ctx.get("scene_context") or "scene_context" in raw:
+        facts, errors = contexto_escena.validate(raw.get("scene_context"), ctx["paragraphs"], ctx["position"], lower, upper,
+                                                 reanchor=ctx.get("scene_reanchor", True))
+        result.update(scene_context=facts, scene_context_version=contexto_escena.VERSION, scene_context_errors=errors)
+        if errors:
+            return {**result, "draft_status": "contexto_sin_soporte_literal"}
+        result["evidence"].extend(citation for fact in facts for citation in fact["evidence"])
+        if extended:
+            result["scene_context_extended"] = True
     result["brief"] = " ".join([core, *(a["text"] for a in result["accessories"] if a["kept"])])
     return {**result, "draft_status": "utilizable"}
 
 
-def draft_card(root, key, ctx, pid, sources, phase="draft", origin="discovery"):
+def draft_card(root, key, ctx, pid, sources, phase="draft", origin="discovery", *, prior_pick=None):
     index = ctx["position"][pid]
     paragraph = ctx["paragraphs"][index]
-    inputs = cut_input(ctx, pid, f"\n\nPárrafo de corte: {pid}.")
     prospective = ctx.get("prospective", False)
-    receipt = phase_call(root, key, phase, inputs, schema=DRAFT_SCHEMA,
-                         rules=draft_rules(ctx) if prospective else DRAFT_RULES, anonymous=prospective)
+    contextual = ctx.get("scene_context", False)
+    purpose = f"\n\nPárrafo de corte: {pid}."
+    if prior_pick is not None:
+        if not contextual or prior_pick["id"] != pid or prior_pick["status"] != "aprobada":
+            raise ValueError("Se requiere una ficha previa aprobada para el mismo corte y modo contextual.")
+        start, end = read_scope(ctx, pid)
+        core = prior_pick["core"]
+        valid, invalid = citation_check(core["evidence"], ctx, start, end - 1, "core")
+        if not core["text"].strip() or not valid or invalid:
+            raise ValueError("El motivo previo no tiene soporte literal en el prefijo de redacción.")
+        purpose += ("\nMotivo anterior aprobado para retocar. Trátalo como una propuesta. "
+                    "Conserva el motivo del corte si el pasaje lo sustenta y corrige sus detalles o encuadre:\n"
+                    + json.dumps({"text": core["text"], "evidence": valid}, ensure_ascii=False))
+    inputs = cut_input(ctx, pid, purpose)
+    rules = draft_rules(ctx) if prospective or contextual else DRAFT_RULES
+    options = {}
+    if ctx.get("draft_profile") == R3_DRAFT and phase == "draft" and prior_pick is None:
+        lower, end = read_scope(ctx, pid)
+        reread = ctx["paragraphs"][max(lower, end - 3):end]
+        inputs[-1]["content"].append({"type": "input_text", "text": R3_REREAD + numbered(reread)})
+        rules += "\n\n" + R3_RULES
+        options = {"model": R3_MODEL, "max_output_tokens": R3_MAX_OUTPUT_TOKENS}
+    receipt = phase_call(root, key, phase, inputs, schema=SCENE_DRAFT_SCHEMA if contextual else DRAFT_SCHEMA,
+                         rules=rules, anonymous=prospective, **options)
     card = {
         "id": pid, "page": paragraph["page"], "chapter": paragraph["chapter"],
         "segment": ctx["segment_at"][index], "source_blocks": sorted({s["block"] for s in sources}),
@@ -416,20 +521,45 @@ def draft_card(root, key, ctx, pid, sources, phase="draft", origin="discovery"):
     else:
         card["draft_status"] = receipt["status"]
     card["final_status"] = card["draft_status"]
+    if card["draft_status"] == "contexto_material_pendiente" and read_scope(ctx, pid)[0] == 0:
+        card["final_status"] = "abstencion_por_contexto"
     return card, receipt
 
 
 def audit_card(root, key, ctx, card, phase):
     pid = card["id"]
     view = {field: card[field] for field in ("title", "brief", "contribution", "evidence")}
+    seal = {}
+    if "scene_context" in card:
+        slug = ctx.get("slug", root.parent.name if root.name == "contenido" else root.name)
+        renderer = ctx.get("scene_prompt_renderer")
+        if renderer:
+            prompt = renderer(card)
+        else:
+            from book_illustrator.render_prompt import production_prompt
+
+            prompt = production_prompt(slug, ctx.get("edition"), card)
+        view.update(scene_context=card["scene_context"], prompt=prompt)
+        seal["prompt_sha256"] = sha256(prompt.encode()).hexdigest()
     content = cut_input(
         ctx, pid,
         f"\n\nCorte al final de {pid}. Única ficha a evaluar:\n" + json.dumps(view, ensure_ascii=False),
+        extended=card.get("scene_context_extended", False),
     )
     questions, thresholds = QUESTIONS, AUDIT_PASS
     if root.name == "contenido":
         questions = [*questions, content_gate.QUESTION]
         thresholds = {**thresholds, content_gate.KEY: content_gate.passes}
+    if seal:
+        implicit = "strict" if "decision_call" in card else contexto_escena.DEFAULT_AUDIT
+        profile = card.get("scene_context_audit", ctx.get("scene_context_audit", implicit))
+        context_questions, passes = contexto_escena.AUDIT_PROFILES[profile]
+        if ctx.get("subject_check"):
+            context_questions = contexto_escena.subject_questions(context_questions)
+        questions = [*questions, *context_questions]
+        thresholds = {**thresholds, **{q["name"]: passes for q in context_questions}}
+        if profile != "strict":
+            seal["scene_context_audit"] = profile
     messages = [{"role": "developer", "content": AUDIT_RULES}, *content]
     receipt = phase_call(root, key, phase, messages, questions=questions, anonymous=ctx.get("prospective", False))
     data = receipt.get("data", {})
@@ -440,7 +570,52 @@ def audit_card(root, key, ctx, card, phase):
     if status == "completed" and len(scores) < len(thresholds):
         status = "abstencion_o_puntaje_invalido"
     return {"scores": scores, "checks": checks, "eligible": all(checks.values()),
-            "status": status, "call": receipt["fingerprint"]}, receipt
+            "status": status, "call": receipt["fingerprint"], **seal}, receipt
+
+
+def repair_scene(root, key, ctx, card, decision=None, phase="scene_repair"):
+    if not ctx.get("scene_context") or card.get("scene_repair"):
+        return []
+    checks = (decision or {}).get("checks", {})
+    profile = (decision or {}).get("scene_context_audit", card.get(
+        "scene_context_audit", ctx.get("scene_context_audit", contexto_escena.DEFAULT_AUDIT)
+    ))
+    questions, _ = contexto_escena.AUDIT_PROFILES[profile]
+    pid = card["id"]
+    extended = card["draft_status"] == "contexto_material_pendiente" and read_scope(ctx, pid)[0] > 0
+    needs_repair = extended or card["draft_status"] in {"nucleo_sin_soporte_local", "contexto_sin_soporte_literal"} or (
+        (decision or {}).get("status") == "completed" and
+        any(not checks.get(q["name"]) for q in questions) and
+        checks.get(content_gate.KEY, True)
+    )
+    if not needs_repair:
+        return []
+    feedback = {field: card.get(field) for field in ("core", "scene_context", "omission")}
+    feedback.update(checks=checks, status=card["draft_status"],
+                    context_errors=[row["reason"] for row in card.get("scene_context_errors", [])])
+    inputs = cut_input(ctx, pid, f"\n\nCorte al final de {pid}. Ficha y comprobaciones que debes revisar:\n"
+                       + json.dumps(feedback, ensure_ascii=False), extended=extended)
+    rules = draft_rules(ctx) + (
+        "\nRevisa solo las afirmaciones problemáticas o necesarias para que el prompt sea dibujable. "
+        "Acota el encuadre si resuelve una incertidumbre sin inventar. Conserva el motivo si sigue siendo fiel y útil. "
+        "Si hace falta inventar un dato material para mostrarlo, omite con una cita diagnóstica."
+    )
+    receipt = phase_call(root, key, phase, inputs, schema=SCENE_DRAFT_SCHEMA, rules=rules,
+                         anonymous=ctx.get("prospective", False))
+    repair = {"draft_call": receipt["fingerprint"], "status": receipt["status"], "variant": None, "decision": None}
+    card["scene_repair"] = repair
+    card["final_status"] = "abstencion_por_contexto"
+    if receipt["status"] != "completed":
+        return [receipt]
+    revised = make_card(receipt["data"], ctx, pid, extended=extended)
+    repair.update(variant=revised, status=revised["draft_status"])
+    if not revised["brief"]:
+        return [receipt]
+    review, audit = audit_card(root, key, {**ctx, "scene_context_audit": profile}, {"id": pid, **revised}, f"{phase}_audit")
+    repair.update(decision=review, status="aprobada" if review["eligible"] else "rechazada")
+    if review["eligible"]:
+        card["final_status"] = "reparada_por_contexto"
+    return [receipt, audit]
 
 
 def adapt_card(root, key, ctx, card, view, decision, *, allowed=True, stage_name="original"):
@@ -451,14 +626,18 @@ def adapt_card(root, key, ctx, card, view, decision, *, allowed=True, stage_name
         return []
     pid = card["id"]
     original = {field: view[field] for field in ("title", "brief", "contribution", "evidence")}
+    contextual = ctx.get("scene_context", False)
+    if contextual:
+        original["scene_context"] = view["scene_context"]
     inputs = cut_input(
         ctx, pid,
         f"\n\nCorte al final de {pid}. Ficha que se descarta si no hay otro encuadre apto:\n"
         + json.dumps(original, ensure_ascii=False),
     )
     prospective = ctx.get("prospective", False)
-    receipt = phase_call(root, key, "content_adapt", inputs, schema=DRAFT_SCHEMA,
-                         rules=adapt_rules(ctx) if prospective else content_gate.ADAPT_RULES, anonymous=prospective)
+    receipt = phase_call(root, key, "content_adapt", inputs, schema=SCENE_DRAFT_SCHEMA if contextual else DRAFT_SCHEMA,
+                         rules=adapt_rules(ctx) if prospective or contextual else content_gate.ADAPT_RULES,
+                         anonymous=prospective)
     adaptation = {"source_stage": stage_name, "prompt_call": receipt["fingerprint"], "status": receipt["status"],
                   "variant": None, "decision": None}
     card["content_adaptation"] = adaptation
@@ -475,7 +654,9 @@ def adapt_card(root, key, ctx, card, view, decision, *, allowed=True, stage_name
         {normalized(a["text"]) for a in frame.get("accessories", []) if a["kept"]}
         for frame in (view, alternative)
     )
-    if new_core == old_core and not new_details < old_details:
+    old_facts, new_facts = ({(fact["kind"], normalized(fact["text"])) for fact in frame.get("scene_context", [])}
+                            for frame in (view, alternative))
+    if new_core == old_core and not new_details < old_details and old_facts == new_facts:
         adaptation["status"] = "sin_cambio_material"
         return [receipt]
     audited, review = audit_card(root, key, ctx, {"id": pid, **alternative}, "content_reaudit")
@@ -648,7 +829,8 @@ def recover(root, key, ctx, pool, before, cards, proposals):
             decision = card["initial_decision"] or {}
             checks = decision.get("checks", {})
             recoverable = (decision.get("status") == "completed" and checks.get("aporte") and
-                           not decision["eligible"] and any(a["kept"] for a in card["accessories"]))
+                           not decision["eligible"] and not card.get("scene_repair") and
+                           any(a["kept"] for a in card["accessories"]))
             if content_mode:
                 recoverable = (recoverable and checks.get(content_gate.KEY) and
                                not attempted_sources.intersection(card["source_proposals"]))
@@ -692,7 +874,10 @@ def recover(root, key, ctx, pool, before, cards, proposals):
         if attempt["type"] == "reduced":
             card = by_pid[pid]
             reduced = {field: card[field] for field in ("title", "core", "contribution")}
-            reduced.update(brief=card["core"]["text"], evidence=card["core"]["evidence"])
+            reduced.update(brief=card["core"]["text"], evidence=card["core"]["evidence"].copy())
+            if "scene_context" in card:
+                reduced.update(scene_context=card["scene_context"], scene_context_version=card["scene_context_version"])
+                reduced["evidence"].extend(citation for fact in reduced["scene_context"] for citation in fact["evidence"])
             reduced["decision"], receipt = audit_card(root, key, ctx, {"id": pid, **reduced}, "gap_audit")
             card["repair"] = reduced
             card["final_status"] = "reparada" if reduced["decision"]["eligible"] else "reparacion_rechazada"
@@ -729,6 +914,7 @@ def recover(root, key, ctx, pool, before, cards, proposals):
             if content_mode:
                 calls.extend(adapt_card(root, key, ctx, card, card, decision,
                                         allowed=not (adapted_sources & set(card["source_proposals"]))))
+        calls.extend(repair_scene(root, key, ctx, card, card["initial_decision"], phase="gap_scene_repair"))
         return {**search, "status": card["final_status"], "calls": [r["fingerprint"] for r in calls]}, card, block, calls
 
     rows = stage(pool, "Búsquedas de recuperación", try_option, searches)
@@ -780,9 +966,10 @@ def priced_text_attempt(row):
     ordinary = tokens - cached - writes
     long_writes = details.get("cache_write_tokens_details", {}).get("ttl_12h_tokens", 0)
     if (endpoint not in {"responses", "decisions"} or min(ordinary, cached, writes, long_writes) < 0
-            or long_writes > writes or (long_writes and (model != WRITER or endpoint != "responses"))):
+            or long_writes > writes or (long_writes and (model not in (WRITER, R3_MODEL) or endpoint != "responses"))):
         raise ValueError("Recibo de texto inesperado")
-    input_rate, read_rate, write_rate, output_rate = map(Decimal, map(str, RATES[model]))
+    rates = R3_RATES if model == R3_MODEL else RATES[model]
+    input_rate, read_rate, write_rate, output_rate = map(Decimal, map(str, rates))
     inputs = ordinary * input_rate + cached * read_rate + (writes + long_writes) * write_rate
     outputs = usage["output_tokens"] * output_rate if endpoint == "responses" else Decimal(0)
     if model == WRITER and tokens > 272_000:
@@ -811,15 +998,28 @@ def usage_totals(receipts):
 
 def describe_pick(card, view, decision, version):
     fields = ("id", "page", "chapter", "segment", "source_blocks", "source_proposals", "value", "draft_call", "origin")
+    context = {field: view[field] for field in ("scene_context", "scene_context_version", "scene_context_extended")
+               if field in view}
+    if context:
+        context["prompt_sha256"] = decision["prompt_sha256"]
+        if "scene_context_audit" in decision:
+            context["scene_context_audit"] = decision["scene_context_audit"]
     return {**{f: card[f] for f in fields},
             **{f: view[f] for f in ("title", "brief", "core", "evidence", "contribution")}, "version": version,
             "status": "aprobada" if decision["eligible"] else decision["status"] if decision["status"] != "completed" else "rechazada",
-            "scores": decision["scores"], "decision_call": decision["call"]}
+            "scores": decision["scores"], "decision_call": decision["call"], **context}
 
 
 def variant_pool(cards, variant):
     pool = []
     for c in cards:
+        scene_repair = c.get("scene_repair") or {}
+        repaired = scene_repair.get("decision") or {}
+        if variant != "antes" and repaired.get("eligible"):
+            if c["origin"] == "discovery" or variant in ("contenido", "reparada"):
+                pick = describe_pick(c, scene_repair["variant"], repaired, "repaired_context")
+                pool.append({**pick, "draft_call": scene_repair["draft_call"]})
+            continue
         if not c["brief"]:
             continue
         audit = c["initial_decision"]
@@ -888,7 +1088,40 @@ def make_variant(label, cards, conflicts, ctx, only=None):
             "pool_count": len(pool), "approved_picks": sum(p["status"] == "aprobada" for p in picks)}
 
 
-def run(book, key, workers, *, content_mode=False, output=OUT, interval=INTERVAL, prospective=False):
+def pin_drafter(root, key, ctx, corpus_hash, previous, saved):
+    if saved is None:
+        # A reservation, result, or image predates the pin even if resultados.json is missing.
+        started = (previous or any(path.name != ".validation.lock" for path in root.iterdir()) or
+                   any(path.name not in {"corpus.json", "contenido"} for path in root.parent.iterdir()))
+        use_sol = key is not None and ctx["scene_context"] and not started and not english_metadata(ctx)
+        writer = R3_DRAFT if use_sol else LUNA_DRAFT
+    else:
+        writer = saved["profile"]
+        if writer not in (R3_DRAFT, LUNA_DRAFT) or (writer == R3_DRAFT and not ctx["scene_context"]):
+            raise ValueError("Perfil de redacción incompatible con la selección del catálogo.")
+    model = R3_MODEL if writer == R3_DRAFT else WRITER
+    # Resumes must use the exact original instructions, including pre-check Sol runs.
+    ctx["subject_check"] = ctx["scene_context"] and ("subject_check" in saved if saved is not None else not started)
+    contract = [draft_rules(ctx), SCENE_DRAFT_SCHEMA if ctx["scene_context"] else DRAFT_SCHEMA]
+    if ctx["subject_check"]:
+        contract.append(contexto_escena.SUBJECT_AUDIT)
+    if writer == R3_DRAFT:
+        contract.extend((R3_RULES, R3_REREAD, 3, R3_MAX_OUTPUT_TOKENS))
+    pin = {"profile": writer, "model": model, "corpus_sha256": corpus_hash,
+           "scene_context": ctx["scene_context"], "scene_context_audit": ctx["scene_context_audit"],
+           "scene_reanchor": ctx["scene_reanchor"], "draft_contract_sha256": digest(contract)}
+    if ctx["subject_check"]:
+        pin["subject_check"] = contexto_escena.SUBJECT_VERSION
+    if saved is not None and saved != pin:
+        raise ValueError("El perfil fijado de redacción no coincide con el protocolo o el corpus actuales.")
+    path = root / "perfil-redaccion.json"
+    if key is not None and not path.is_file():
+        save_json(path, pin)
+    return pin
+
+
+def run(book, key, workers, *, content_mode=False, output=OUT, interval=INTERVAL, prospective=False,
+        scene_context=None, edition=None, scene_context_audit=None):
     historical = output / book
     root = historical / "contenido" if content_mode else historical
     ctx = work_context(historical / "corpus.json")
@@ -897,10 +1130,48 @@ def run(book, key, workers, *, content_mode=False, output=OUT, interval=INTERVAL
     if prospective:
         ctx.update(prospective=True, boundaries=corte.prefix_boundaries(ctx["paragraphs"]))
     corpus_hash = sha256(ctx["snapshot"]).hexdigest()
+    result_path = root / "resultados.json"
     cache = root / "llamadas"
-    cache.mkdir(parents=True, exist_ok=True)
+    root.mkdir(parents=True, exist_ok=True)
     with (root / ".validation.lock").open("a") as lock, ThreadPoolExecutor(max_workers=workers) as pool:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        previous = read_json(result_path) if result_path.is_file() else {}
+        if previous and previous.get("excluded_rows", 0) != ctx["excluded_rows"]:
+            raise ValueError("Selección histórica con otro filtro de prosa. Conserva sus recibos y usa otra carpeta.")
+        historical_replay = (previous.get("corpus_sha256") == corpus_hash and
+                             previous.get("reading_scope") == (PROSPECTIVE_VERSION if prospective else None) and
+                             not previous.get("scene_context_version"))
+        saved = None
+        if prospective and content_mode:
+            pin_path = root / "perfil-redaccion.json"
+            archived = previous.get("draft_profile")
+            saved = read_json(pin_path) if pin_path.is_file() else archived
+            if pin_path.is_file() and not isinstance(saved, dict):
+                raise ValueError("El perfil fijado de redacción debe ser un objeto JSON.")
+            if archived is not None and archived != saved:
+                raise ValueError("El perfil fijado difiere del perfil archivado con el resultado.")
+        # An interrupted, pre-context selection may have receipts but no result yet.
+        legacy_run = not previous and saved is None and (root / "llamadas").exists() and any((root / "llamadas").glob("*.json"))
+        if scene_context is None:
+            scene_context = (saved["scene_context"] if saved is not None
+                             else prospective and not historical_replay and not legacy_run)
+        recorded_profile = previous.get("scene_context_audit", "strict") if previous.get("scene_context_version") else None
+        if saved is not None:
+            recorded_profile = saved["scene_context_audit"]
+        if scene_context_audit and recorded_profile and scene_context_audit != recorded_profile:
+            raise ValueError("La selección ya tiene otro perfil de auditoría contextual. Usa otra carpeta para el ensayo.")
+        profile = scene_context_audit or recorded_profile or contexto_escena.DEFAULT_AUDIT
+        if profile not in contexto_escena.AUDIT_PROFILES:
+            raise ValueError(f"Perfil de auditoría contextual desconocido: {profile}")
+        reanchor = not previous.get("scene_context_version") or previous.get("scene_context_citation_policy") == contexto_escena.CITATION_POLICY
+        if saved is not None:
+            reanchor = saved["scene_reanchor"]
+        ctx.update(scene_context=scene_context, scene_context_audit=profile, scene_reanchor=reanchor, slug=book, edition=edition)
+        pin = pin_drafter(root, key, ctx, corpus_hash, previous, saved) if prospective and content_mode else None
+        if pin is not None:
+            ctx["draft_profile"] = pin["profile"]
+        if key is not None:
+            cache.mkdir(exist_ok=True)
         blocks, receipts = discover(root, key, ctx, pool)
         by_cut = allocate(blocks)
         print(detection_summary(root, len(by_cut), workers, receipts, cache_only=key is None), flush=True)
@@ -920,6 +1191,10 @@ def run(book, key, workers, *, content_mode=False, output=OUT, interval=INTERVAL
             return receipt
 
         receipts.extend(stage(pool, "Decisions individuales", audit, (c for c in cards if c["brief"]), warm_prefix=True))
+        if scene_context:
+            repaired = stage(pool, "Revisión focalizada de contexto",
+                             lambda c: repair_scene(root, key, ctx, c, c["initial_decision"]), cards, warm_prefix=True)
+            receipts.extend(receipt for batch in repaired for receipt in batch)
         if content_mode:
             adaptation_calls = stage(
                 pool, "Adaptaciones por contenido",
@@ -949,8 +1224,10 @@ def run(book, key, workers, *, content_mode=False, output=OUT, interval=INTERVAL
             admitted = {p["id"] for p in eligible}
             unpublishable = [c for c in cards if c["id"] not in admitted]
             final_variant["omitted_ids"] = [c["id"] for c in unpublishable if any(
-                d and not d["checks"][content_gate.KEY]
-                for d in (c["initial_decision"], (c["repair"] or {}).get("decision"))
+                d and not d["checks"][content_gate.KEY] for d in (
+                    c["initial_decision"], (c["repair"] or {}).get("decision"),
+                    (c.get("scene_repair") or {}).get("decision"),
+                )
             )]
             variants = [final_variant]
         else:
@@ -965,6 +1242,8 @@ def run(book, key, workers, *, content_mode=False, output=OUT, interval=INTERVAL
         phases = ("detect", "draft", "audit", "gap_detect", "gap_draft", "gap_audit")
         if content_mode:
             phases += ("content_adapt", "content_reaudit")
+        if scene_context:
+            phases += ("scene_repair", "scene_repair_audit", "gap_scene_repair", "gap_scene_repair_audit")
         usage = {phase: usage_totals(r for r in receipts if r["phase"] == phase) for phase in phases}
         by_arm = {"antes_sin_auditoria_en_produccion": ("detect", "draft"), "despues": ("detect", "draft", "audit"),
                   "reparada": ("detect", "draft", "audit", "gap_detect", "gap_draft", "gap_audit"),
@@ -981,6 +1260,10 @@ def run(book, key, workers, *, content_mode=False, output=OUT, interval=INTERVAL
                     segment_calls.append(card["initial_decision"]["call"])
                 if card["repair"]:
                     segment_calls.append(card["repair"]["decision"]["call"])
+                if repair := card.get("scene_repair"):
+                    segment_calls.append(repair["draft_call"])
+                    if repair["decision"]:
+                        segment_calls.append(repair["decision"]["call"])
                 if adaptation := card.get("content_adaptation"):
                     segment_calls.append(adaptation["prompt_call"])
                     if adaptation["decision"]:
@@ -1015,6 +1298,17 @@ def run(book, key, workers, *, content_mode=False, output=OUT, interval=INTERVAL
                   "usage": usage, "usage_by_arm": {label: usage_totals(r for r in receipts if r["phase"] in phases)
                                                    for label, phases in by_arm.items()},
                   "usage_total": usage_totals(receipts)}
+        if ctx["excluded_rows"]:
+            result["excluded_rows"] = ctx["excluded_rows"]
+        if pin is not None:
+            result["draft_profile"] = pin
+        if pin is not None and pin["profile"] == R3_DRAFT:
+            result["models"].update(draft=R3_MODEL, gap_draft=WRITER, scene_repair=WRITER, content_adapt=WRITER)
+            uncached, cache_read, cache_write, output_rate = R3_RATES
+            result["methodology"]["draft_pricing_usd_per_million"] = {
+                "uncached": uncached, "cache_read": cache_read, "cache_write": cache_write,
+                "cache_write_12h": 2 * cache_write, "responses_output": output_rate,
+            }
         if content_mode:
             new_receipts = [r for r in by_fingerprint.values() if (cache / f"{r['fingerprint']}.json").is_file()]
             new_fingerprints = {r["fingerprint"] for r in new_receipts}
@@ -1058,13 +1352,32 @@ def run(book, key, workers, *, content_mode=False, output=OUT, interval=INTERVAL
                           candidate_target_words={"first": 150, "step": 300},
                           detector_format_recovery="literal support and no explicit omission can proceed to draft with missing detector reason; contribution is mandatory in the card and Decisions",
                           recovery="one per long gap: simplify the existing audited card or try one exact-cut search on a new paragraph")
+            if pin is not None and pin["profile"] == R3_DRAFT:
+                method["draft_context"] += "; first draft also rereads up to three already-read paragraphs verbatim"
+        if scene_context:
+            result["scene_context_version"] = contexto_escena.VERSION
+            if reanchor:
+                result["scene_context_citation_policy"] = contexto_escena.CITATION_POLICY
+            result["methodology"].update(
+                audit_format="one anonymous card, same reading prefix and exact image prompt; two additional grouped predicates",
+                scene_context_min=0.70,
+                scene_context_policy="literal claims and framing needed for the visible instant; one focused repair if needed",
+                scene_context_prefix_extension="up to five additional earlier cache segments if the draft identifies a missing material fact",
+            )
+            if profile != "strict":
+                result["scene_context_audit"] = profile
+                result["methodology"].pop("scene_context_min")
+                result["methodology"].update(
+                    audit_format="one anonymous card, same reading prefix and exact image prompt; three material risk predicates",
+                    scene_context_risk_max=0.30,
+                )
         if ctx["path"].read_bytes() != ctx["snapshot"]:
             raise ValueError("El corpus cambió durante la validación.")
-        result_path = root / "resultados.json"
-        previous = read_json(result_path) if not content_mode and result_path.is_file() else {}
         original_hash = previous.get("input_code_sha256")
         # The independent historical audit binds the literal bytes of unchanged 3Q results.
-        if not original_hash or previous != json.loads(json.dumps({**result, "input_code_sha256": original_hash})):
+        if not (historical_replay and not scene_context) and (
+            not original_hash or previous != json.loads(json.dumps({**result, "input_code_sha256": original_hash}))
+        ):
             save_json(result_path, result)
         for variant in variants:
             print(book, variant["id"], variant["cadence"]["pages"], flush=True)

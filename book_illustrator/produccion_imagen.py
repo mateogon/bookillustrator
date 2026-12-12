@@ -10,14 +10,18 @@ import json
 import os
 from threading import Event
 
-from book_illustrator import corte, seleccion
+from book_illustrator import contexto_escena, corte, seleccion
 from book_illustrator.coleccion import LOCAL_SELECTION, PUBLIC_SELECTION, atomic_write, encode, public_catalog
+from book_illustrator.coleccion_epub import review_anchors
 from book_illustrator.imagenes import (
     IMAGE_OPTIONS, image_attempts_by_cut, journal, plan, png_sha256, previous_attempts, submit_image,
     terminal_content_failure,
 )
 from book_illustrator.muestras import public_sample_version
-from book_illustrator.render_prompt import PUBLIC_PROMPT_VERSION, PUBLIC_STYLES, PROMPT_VERSION, make_prompt, make_public_prompt
+from book_illustrator.render_prompt import (
+    PROMPT_VERSION, PUBLIC_PROMPT_VERSION, PUBLIC_STYLES, SCENE_FIELDS, make_prompt,
+    make_public_prompt, require_audited_prompt,
+)
 from book_illustrator.runtime import api_key, read_json
 
 PNG_RECEIPT = ".png.json"
@@ -51,21 +55,59 @@ def reuse_sample(folder, sample, prompt, samples):
                 usage=entry["usage"], sha256=digest, origin="muestra")
 
 
-def selection_context(directory):
+def selection_context(directory, *, edition=None):
     result = read_json(directory / "contenido/resultados.json")
     ctx = seleccion.work_context(directory / "corpus.json")
-    ctx.update(prospective=True, boundaries=corte.prefix_boundaries(ctx["paragraphs"]))
+    if result.get("excluded_rows", 0) != ctx["excluded_rows"]:
+        raise ValueError("La selección incluye contenedores estructurales. Revisa los cortes antes de renderizar.")
+    subject_check = result.get("draft_profile", {}).get("subject_check")
+    if subject_check is not None and subject_check != contexto_escena.SUBJECT_VERSION:
+        raise ValueError("Versión de control de sujetos desconocida.")
+    ctx["subject_check"] = subject_check is not None
+    ctx.update(prospective=True, boundaries=corte.prefix_boundaries(ctx["paragraphs"]),
+               slug=directory.name, edition=edition)
     if (result.get("reading_scope") != seleccion.PROSPECTIVE_VERSION or result["book"] != directory.name or
             result["corpus_sha256"] != sha256(ctx["snapshot"]).hexdigest()):
         raise ValueError(f"{directory.name}: se requiere una selección prospectiva del corpus actual.")
+    picks = [pick for variant in result["variants"] for pick in variant["picks"]]
+    version = result.get("scene_context_version")
+    if version is not None and (version != contexto_escena.VERSION or
+                                any(pick.get("scene_context_version") != version or
+                                    "scene_context" not in pick for pick in picks)):
+        raise ValueError(f"{directory.name}: la selección contiene fichas fuera del protocolo de contexto.")
+    ctx["scene_context"] = version is not None or any("scene_context" in pick for pick in picks)
+    ctx["scene_context_audit"] = result.get("scene_context_audit", "strict")
     return result, ctx
 
 
 def verify_pick(ctx, pick):
-    start, cutoff = seleccion.read_scope(ctx, pick["id"])
+    scope = {"extended": True} if pick.get("scene_context_extended") is True else {}
+    start, cutoff = seleccion.read_scope(ctx, pick["id"], **scope)
     valid, invalid = seleccion.citation_check(pick["evidence"], ctx, start, cutoff - 1, "imagen")
     if not valid or invalid or pick["page"] != ctx["pages"][cutoff - 1]:
         raise ValueError(f"{pick['id']}: evidencia de imagen inválida para el corte.")
+    if "scene_context" in pick:
+        if pick.get("scene_context_audit", "strict") != ctx.get("scene_context_audit", "strict"):
+            raise ValueError(f"{pick['id']}: la ficha usa otro perfil de auditoría de contexto.")
+        facts, errors = contexto_escena.validate(pick["scene_context"], ctx["paragraphs"], ctx["position"],
+                                                 start, cutoff - 1)
+        if errors or facts != pick["scene_context"]:
+            raise ValueError(f"{pick['id']}: hechos de escena inválidos para el corte: {errors}")
+
+
+def verify_decisions(root, ctx, pick, prompt):
+    require_audited_prompt(pick, prompt)
+    if "scene_context" not in pick:
+        return
+    fingerprint = pick["decision_call"]
+    if len(fingerprint) != 64 or any(char not in "0123456789abcdef" for char in fingerprint):
+        raise ValueError(f"{pick['id']}: huella de Decisions inválida.")
+    receipt = read_json(root / "llamadas" / (fingerprint + ".json"))
+    evaluated, cached = seleccion.audit_card(root, None, ctx, pick, receipt["phase"])
+    if (cached != receipt or receipt.get("endpoint") != "decisions" or receipt.get("status") != "completed" or
+            not evaluated["eligible"] or
+            evaluated["call"] != fingerprint or evaluated["prompt_sha256"] != pick["prompt_sha256"]):
+        raise ValueError(f"{pick['id']}: Decisions no aprueba la ficha ni su prompt.")
 
 
 def prompt_profile(slug, edition, *, prompt_version=None):
@@ -73,13 +115,14 @@ def prompt_profile(slug, edition, *, prompt_version=None):
         work = edition["work_id"]
         version = prompt_version or PUBLIC_PROMPT_VERSION
         return partial(make_public_prompt, work, version=version), version, PUBLIC_STYLES[work][0]
-    return partial(make_prompt, slug), PROMPT_VERSION, "Graphite and gray wash"
+    version = prompt_version or PROMPT_VERSION
+    return partial(make_prompt, slug, version=version), version, "Graphite and gray wash"
 
 
 def prepare(slug, sample, first_prompt, *, collection=LOCAL_SELECTION, edition=None):
     directory = collection / slug
     folder = directory / "imagenes-finales"
-    result, ctx = selection_context(directory)
+    result, ctx = selection_context(directory, edition=edition)
     corpus_hash = result["corpus_sha256"]
     render, version, _ = prompt_profile(slug, edition, prompt_version=sample.get("prompt_version"))
     if edition is not None and read_json(directory / "corpus.json")["source_sha256"] != edition["sha256"]:
@@ -91,12 +134,16 @@ def prepare(slug, sample, first_prompt, *, collection=LOCAL_SELECTION, edition=N
             sample["image"] != f"color/{slug}.png" or
             len({p["id"] for p in picks}) != len(picks) or
             any(p["status"] != "aprobada" for p in picks) or
+            any(sample.get(field) != picks[0].get(field) for field in SCENE_FIELDS) or
             (picks[0]["draft_call"], picks[0]["decision_call"]) !=
             (sample["draft_call"], sample["decision_call"])):
         raise ValueError(f"{slug}: la selección no coincide con la muestra aprobada")
+    jobs = {}
     for pick in picks:
         verify_pick(ctx, pick)
-    jobs = {p["id"] + ".png": render(p) for p in picks}
+        prompt = render(pick)
+        verify_decisions(directory / "contenido", ctx, pick, prompt)
+        jobs[pick["id"] + ".png"] = prompt
     prompts = [{"id": p["id"], "out": name, "prompt": prompt}
                for p, (name, prompt) in zip(picks, jobs.items())]
     path = folder / "prompts.jsonl"
@@ -108,26 +155,39 @@ def prepare(slug, sample, first_prompt, *, collection=LOCAL_SELECTION, edition=N
         alternative = folder / "adaptaciones" / (p["id"] + ".json")
         if alternative.is_file():
             record = read_json(alternative)
+            card = record["card"]
             if (not record["decision"]["eligible"] or record["source_decision_call"] != p["decision_call"] or
                     record.get("prompt_version") != version or
-                    record["image_prompt"] != render(record["card"])):
+                    record["image_prompt"] != render(card)):
                 raise ValueError(f"{alternative}: adaptación sin aprobación aplicable")
             initial_cut = p["id"]
             if record.get("replacement"):
                 jobs.pop(initial_cut + ".png")
                 p = record["replacement"]
-            p = {**p, **{k: record["card"][k] for k in ("brief", "core", "title", "evidence")},
+            if "scene_context" in card:
+                audit_root = (folder / "adaptaciones" / slug / "contenido" if
+                              record.get("new_cut") or not record.get("replacement") else directory / "contenido")
+                verify_decisions(audit_root, ctx, card, record["image_prompt"])
+            p = {**p, **{k: card[k] for k in ("brief", "core", "title", "evidence", *SCENE_FIELDS) if k in card},
                  "version": "adapted_content", "image_adaptation": {
                      "reason": "Bloqueo de contenido durante la generación",
                      "source_cut": initial_cut,
                      "new_cut": record.get("new_cut", False),
                      "draft_call": record["draft_call"], "decision_call": record["decision"]["call"],
-                     "evidence": record["card"]["evidence"]}}
+                     "evidence": card["evidence"]}}
+            if "scene_context" in card:
+                for field in SCENE_FIELDS:
+                    if field not in card:
+                        p.pop(field, None)
+                p.update(prompt_sha256=card["prompt_sha256"], draft_call=record["draft_call"],
+                         decision_call=card["decision_call"])
             verify_pick(ctx, p)
             jobs[p["id"] + ".png"] = render(p)
         revised_picks.append(p)
     if len(jobs) != len(revised_picks):
         raise ValueError(f"{slug}: dos imágenes usarían el mismo corte.")
+    if ctx["scene_context"]:
+        review_anchors(json.loads(ctx["snapshot"]), {pick["id"] for pick in revised_picks})
     sample_failure = sample.get("image_failure")
     if sample_failure is not None:
         attempts, unconfirmed = image_attempts_by_cut(collection / "muestras/color")
@@ -144,11 +204,13 @@ def prepare(slug, sample, first_prompt, *, collection=LOCAL_SELECTION, edition=N
 def verified_image(folder, pick, jobs):
     path = folder / (pick["id"] + ".png")
     rec = read_json(path.with_suffix(PNG_RECEIPT))
+    require_audited_prompt(pick, jobs[path.name])
     if (png_sha256(path.read_bytes()) != rec["sha256"] or
             sha256(jobs[path.name].encode()).hexdigest() != rec["prompt_sha256"] or
             not rec.get("request_id") or not all(rec[k] == v for k, v in IMAGE_OPTIONS.items())):
         raise ValueError(f"{path}: no coincide con el recibo")
     image = {**{k: pick[k] for k in ("id", "page", "title", "brief", "version", "draft_call", "decision_call")},
+             **{k: pick[k] for k in SCENE_FIELDS if k in pick},
              **{k: rec[k] for k in ("file", "sha256", "prompt_sha256", "origin")}}
     if pick.get("image_adaptation"):
         image["image_adaptation"] = pick["image_adaptation"]
@@ -159,7 +221,8 @@ def public_scene(edition, paragraph, pick, image):
     scene = {**paragraph, "title": pick["title"], "description": pick["brief"],
              "file": image["file"], "sha256": image["sha256"], "evidence": pick["evidence"],
              "prompt_sha256": image["prompt_sha256"]}
-    if pick.get("content_label") or pick.get("image_adaptation"):
+    scene.update({key: pick[key] for key in SCENE_FIELDS if key in pick})
+    if pick.get("content_label") or pick.get("image_adaptation") or image.get("image_adaptation"):
         scene["content_label"] = ("Scene reframed for content" if seleccion.english_metadata(edition)
                                   else seleccion.content_gate.LABEL)
     return scene
@@ -181,12 +244,15 @@ def publish(slug, folder, picks, jobs, corpus_hash, *, edition=None, omissions=(
         manifest["omissions"] = omissions
     atomic_write(folder / "prompts-finales.jsonl", ("\n".join(lines) + "\n").encode())
     atomic_write(folder / "ilustraciones.json", encode(manifest))
-    if edition is not None:
+    if edition is not None or any("scene_context" in pick for pick in picks):
         corpus = read_json(folder.parent / "corpus.json")
-        paragraphs = {row["id"]: row for row in corpus["paragraphs"]}
-        scenes = [public_scene(edition, paragraphs[pick["id"]], pick, image)
+        review_edition = edition or {"id": slug, "sha256": corpus["source_sha256"],
+                                     "language": corpus.get("language", "es")}
+        paragraphs = review_anchors(corpus, {pick["id"] for pick in picks})
+        scenes = [public_scene(review_edition, paragraphs[pick["id"]], pick, image)
                   for pick, image in zip(picks, images, strict=True)]
-        write_public_scenes(folder / "escenas.json", edition, scenes, omissions=omissions)
+        write_public_scenes(folder / "escenas.json", review_edition, scenes, omissions=omissions)
+    if edition is not None:
         print(f"{slug}: {len(images)} PNG con recibos, {len(omissions)} omisiones terminales.", flush=True)
     else:
         print(f"{slug}: {len(images)} PNG con recibos.", flush=True)
@@ -206,8 +272,11 @@ def public_book_status(slug, state, edition, sample):
         if (folder / name).is_file():
             delivered.append(pick)
         elif pid not in unconfirmed and terminal_content_failure(attempt, prompt_sha):
-            omitted.append({"id": pid, "draft_call": pick["draft_call"], "decision_call": pick["decision_call"],
-                            "journal": source, "attempt": attempt})
+            omission = {"id": pid, "draft_call": pick["draft_call"], "decision_call": pick["decision_call"],
+                        "journal": source, "attempt": attempt}
+            if change := pick.get("image_adaptation"):
+                omission["source_cut"] = change["source_cut"]
+            omitted.append(omission)
         else:
             pending.append({"id": pid, "attempt": attempt, "unconfirmed": pid in unconfirmed})
     status = {"edition": slug, "source_sha256": edition["sha256"], "expected": len(picks),
@@ -287,7 +356,7 @@ def execute(slugs, workers, *, collection=LOCAL_SELECTION):
             if catalog and not eligible:
                 remaining[slug] = int(public_book_status(slug, states[slug], catalog[slug], sample))
             elif not pending:
-                publish(slug, *states[slug])
+                publish(slug, *states[slug], prompt_version=samples[slug].get("prompt_version"))
         count = sum(map(len, queue))
         print(f"{count} solicitudes previstas, {workers} en paralelo.", flush=True)
         if count:
@@ -326,7 +395,7 @@ def execute(slugs, workers, *, collection=LOCAL_SELECTION):
                             partial.flush()
                         remaining[slug] = int(public_book_status(slug, states[slug], catalog[slug], samples[slug]))
                     else:
-                        publish(slug, *states[slug])
+                        publish(slug, *states[slug], prompt_version=samples[slug].get("prompt_version"))
         return int(any(remaining.values()))
 
 
@@ -338,9 +407,9 @@ def reframe(slug, pid, *, collection=LOCAL_SELECTION):
     if destination.is_file():
         return True
     edition = public_catalog()[slug] if collection == PUBLIC_SELECTION else None
-    prompt_version = public_sample_version(collection / "muestras", slug) if edition else None
+    prompt_version = sample_version(collection, slug, edition)
     render, prompt_version, _ = prompt_profile(slug, edition, prompt_version=prompt_version)
-    result, ctx = selection_context(directory)
+    result, ctx = selection_context(directory, edition=edition)
     [variant] = [v for v in result["variants"] if v["id"] == "contenido"]
     pick = next((p for p in variant["picks"] if p["id"] == pid), None)
     if pick is None:
@@ -355,7 +424,8 @@ def reframe(slug, pid, *, collection=LOCAL_SELECTION):
     verify_pick(ctx, pick)
     inputs = seleccion.cut_input(ctx, pid, purpose)
     key = api_key()
-    draft = seleccion.phase_call(root, key, "production_reframe", inputs, schema=seleccion.DRAFT_SCHEMA,
+    schema = seleccion.SCENE_DRAFT_SCHEMA if ctx["scene_context"] else seleccion.DRAFT_SCHEMA
+    draft = seleccion.phase_call(root, key, "production_reframe", inputs, schema=schema,
                                  rules=seleccion.adapt_rules(ctx), anonymous=True)
     if draft["status"] != "completed":
         return False
@@ -368,6 +438,11 @@ def reframe(slug, pid, *, collection=LOCAL_SELECTION):
         print(f"{slug}/{pid}: no se obtuvo otro motivo sustentado.", flush=True)
         return False
     decision, _ = seleccion.audit_card(root, key, ctx, {"id": pid, **card}, "production_reaudit")
+    if "scene_context" in card:
+        card.update(prompt_sha256=decision["prompt_sha256"], decision_call=decision["call"],
+                    scene_context_version=contexto_escena.VERSION)
+        if "scene_context_audit" in decision:
+            card["scene_context_audit"] = decision["scene_context_audit"]
     record = dict(cut=pid, source_decision_call=pick["decision_call"], original_brief=pick["brief"],
                   draft_call=draft["fingerprint"], card=card, decision=decision, prompt_version=prompt_version,
                   image_prompt=render(card))
@@ -375,9 +450,18 @@ def reframe(slug, pid, *, collection=LOCAL_SELECTION):
         atomic_write(destination.with_suffix(".rechazada.json"), encode(record))
         print(f"{slug}/{pid}: ficha alternativa rechazada: {decision['checks']}", flush=True)
         return False
+    require_audited_prompt(card, record["image_prompt"])
     atomic_write(destination, encode(record))
     print(f"{slug}/{pid}: encuadre distinto aprobado {card['title']}", flush=True)
     return True
+
+
+def sample_version(collection, slug, edition):
+    output = collection / "muestras"
+    if edition is not None:
+        return public_sample_version(output, slug)
+    manifest = read_json(output / "manifest.json")
+    return next((book.get("prompt_version") for book in manifest["books"] if book["slug"] == slug), None)
 
 
 def neighboring_cuts(slug, *, collection=LOCAL_SELECTION):
@@ -385,10 +469,10 @@ def neighboring_cuts(slug, *, collection=LOCAL_SELECTION):
     directory = collection / slug
     folder = directory / "imagenes-finales"
     edition = public_catalog()[slug] if collection == PUBLIC_SELECTION else None
-    prompt_version = public_sample_version(collection / "muestras", slug) if edition else None
+    prompt_version = sample_version(collection, slug, edition)
     render, prompt_version, _ = prompt_profile(slug, edition, prompt_version=prompt_version)
     attempts = previous_attempts(folder)
-    result, _ = selection_context(directory)
+    result, ctx = selection_context(directory, edition=edition)
     [variant] = [v for v in result["variants"] if v["id"] == "contenido"]
     original = variant["picks"]
     actual = list(original)
@@ -424,7 +508,8 @@ def neighboring_cuts(slug, *, collection=LOCAL_SELECTION):
             selected = min(candidates, key=lambda c: (abs(c["page"] - source["page"]),
                                                        -c["scores"]["aporte"], c["id"]))
         else:
-            selected, decision = fresh_cut(slug, pid, lower, upper, attempts, original, neighbors, collection=collection)
+            selected, decision = fresh_cut(slug, pid, lower, upper, attempts, original, neighbors,
+                                           collection=collection, edition=edition)
             fresh = True
         if not selected:
             print(f"{slug}/{pid}: sin otro corte aprobado entre páginas {lower}–{upper}.", flush=True)
@@ -435,6 +520,9 @@ def neighboring_cuts(slug, *, collection=LOCAL_SELECTION):
                          new_cut=fresh, decision=decision or {"call": selected["decision_call"],
                                                               "scores": selected["scores"], "eligible": True},
                          prompt_version=prompt_version, image_prompt=render(selected))
+        verify_pick(ctx, selected)
+        audit_root = folder / "adaptaciones" / slug / "contenido" if fresh else directory / "contenido"
+        verify_decisions(audit_root, ctx, selected, alternate["image_prompt"])
         if record:
             archive = record_path.with_name(f"{pid}-{current['id']}-{record['draft_call'][:10]}.anterior.json")
             atomic_write(archive, encode(record))
@@ -444,9 +532,10 @@ def neighboring_cuts(slug, *, collection=LOCAL_SELECTION):
     return ready
 
 
-def fresh_cut(slug, original_id, lower, upper, attempts, original, neighbors, *, collection=LOCAL_SELECTION):
+def fresh_cut(slug, original_id, lower, upper, attempts, original, neighbors, *, collection=LOCAL_SELECTION,
+              edition=None):
     directory = collection / slug
-    result, ctx = selection_context(directory)
+    result, ctx = selection_context(directory, edition=edition)
     root = directory / "imagenes-finales" / "adaptaciones" / slug / "contenido"
     (root / "llamadas").mkdir(parents=True, exist_ok=True)
     excluded = (set(attempts) | {p["id"] for p in [*original, *neighbors]} |

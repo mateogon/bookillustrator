@@ -2,6 +2,12 @@
 
 Budget with two inputs: **narrative words** and **planned illustrations**. Words are stable across fonts and devices. The illustration count drives generation and visual review. Use **virtual pages** to talk about book length and **paragraph IDs** to position an illustration. Dialogue and long descriptive passages can have very different paragraph counts for the same word count.
 
+## What changed since the baseline
+
+The figures below describe the earlier production run. Fresh Spanish selections now use Sol for first drafts. New selections in both languages can request one focused context repair and an additional visual check when scene facts are present. The old per-book estimate excludes these changes. The offline `recall` command costs nothing in API usage.
+
+For a new run, inspect `contenido/resultados.json` for the selected models, recorded rates and text usage by stage. Count `context_pixels.json` alongside the other visual receipts. Separate cached replays from new provider requests. A targeted correction experiment cost an estimated USD 5.44 for 152 successful renders including retries and 52 text requests. This measures a repair batch with editorial intervention. It cannot predict the cost of illustrating a book from scratch.
+
 ## Measured production baseline
 
 The November 22, 2026 receipt snapshot covered **16 public-catalog editions**, with **1,395,820 narrative words**, **5,355 virtual pages**, **21,418 paragraphs** and **926 generated illustrations**. The aggregate density was **1 illustration per 1,507 words, 5.8 virtual pages or 23.1 paragraphs**. Each measure divides the full corpus count by the production illustration count. It describes the average density across the collection. The released library retains a subset of the generated images.

@@ -1,39 +1,28 @@
 digraph book_illustrator {
-  graph [rankdir=TB, bgcolor="#ffffff", pad="0.23", nodesep="0.24", ranksep="0.34", splines=polyline,
+  graph [rankdir=TB, bgcolor="#ffffff", pad="0.25", nodesep="0.35", ranksep="0.32",
          fontname="Helvetica", fontcolor="#152438", labelloc=t, labeljust=l,
-         label=<<FONT POINT-SIZE="25"><B>From EPUB to illustration</B></FONT>>];
+         label=<<FONT POINT-SIZE="24"><B>From EPUB to illustration</B></FONT>>];
   node [shape=box, style="rounded,filled", color="#9daabe", fillcolor="#f2f5fa", penwidth=1.2,
-        margin="0.18,0.12", fontname="Helvetica", fontcolor="#152438", fontsize=13];
-  edge [color="#566c87", penwidth=1.35, arrowsize=0.72, fontname="Helvetica", fontsize=11];
+        margin="0.19,0.12", fontname="Helvetica", fontcolor="#152438", fontsize=13];
+  edge [color="#566c87", penwidth=1.3, arrowsize=0.72, fontname="Helvetica", fontsize=11];
 
-  corpus [label=<<B>Prepare the EPUB</B><BR/><FONT POINT-SIZE="11">Extract the prose and assign paragraph IDs</FONT>>];
-  selection [label=<<B>Propose scenes and insertion points</B><BR/><FONT POINT-SIZE="11">Each insertion follows a paragraph</FONT>>];
-
-  subgraph cluster_r15 {
-    graph [style="rounded,filled", color="#95bbab", fillcolor="#f2faf6", margin=16,
-           label=<<FONT POINT-SIZE="14"><B>Three-pass direction · lab-tested</B></FONT>>];
-    node [fillcolor="#ffffff", color="#75a493"];
-    context [label=<<B>Shared reading context</B><BR/><FONT POINT-SIZE="11">Latest 32 eligible paragraphs + access to earlier prose<BR/>Chapter wrappers that duplicate prose are excluded</FONT>>];
-    cast [label=<<B>1. Cast reader</B><BR/><FONT POINT-SIZE="11">Who acts or observes, and<BR/>their stage of life</FONT>>];
-    composition [label=<<B>2. Composer</B><BR/><FONT POINT-SIZE="11">One composition with a<BR/>distinct cue for each figure</FONT>>];
-    editor [label=<<B>3. Editor</B><BR/><FONT POINT-SIZE="11">Checks the passage and<BR/>makes evidence-backed fixes</FONT>>];
-    prompt [label=<<B>Final prompt</B><BR/><FONT POINT-SIZE="11">Visual directions and the book’s style</FONT>>];
-
-    {rank=same; cast; composition; editor}
-    context -> {cast editor} [style=dashed, color="#527b6b"];
-    context -> composition [style=dashed, color="#527b6b", weight=30];
-    cast -> composition -> editor -> prompt;
-    // Layout only: keep the output under the middle of the three passes.
-    composition -> prompt [style=invis, weight=30];
-  }
-
-  approve [label=<<B>Review briefs and select a sequence</B><BR/><FONT POINT-SIZE="11">Decisions reviews each brief in the CLI pipeline</FONT>>];
-  generate [label=<<B>Generate the image</B><BR/><FONT POINT-SIZE="11">The model receives the approved prompt</FONT>>];
-  audit [label=<<B>Audit the image</B><BR/><FONT POINT-SIZE="11">Compare visible details with the passage</FONT>>];
-  export [fillcolor="#e6eef9", color="#7496c2",
-          label=<<B>Export the EPUB</B><BR/><FONT POINT-SIZE="11">Color and BOOX editions</FONT>>];
-
-  {node [group=spine]; corpus; selection; context; composition; prompt; approve; generate; audit; export;}
-  corpus -> selection -> context;
-  prompt -> approve -> generate -> audit -> export;
+  corpus [label=<<B>Prepare the EPUB</B><BR/><FONT POINT-SIZE="11">Eligible prose, paragraph IDs and XHTML anchors</FONT>>];
+  selection [label=<<B>Detect a scene</B><BR/><FONT POINT-SIZE="11">Luna reads through the candidate paragraph</FONT>>];
+  recall [label=<<B>Look up a name offline</B><BR/><FONT POINT-SIZE="11">Stop at the reader’s character offset<BR/>Return cited mentions</FONT>>, fillcolor="#fff8e8", color="#b29761"];
+  draft [label=<<B>Draft and cite visible facts</B><BR/><FONT POINT-SIZE="11">Sol for new Spanish runs · Luna for English<BR/>Who acts, who observes, and at what age?</FONT>>];
+  audit [label=<<B>Check the exact image prompt</B><BR/><FONT POINT-SIZE="11">Decisions evaluates seven questions together</FONT>>, fillcolor="#e9f7ee", color="#6b9984"];
+  repair [label=<<B>Repair once with Luna</B><BR/><FONT POINT-SIZE="11">Look farther back if needed<BR/>Keep the same cutoff</FONT>>, fillcolor="#fff8e8", color="#b29761"];
+  generate [label=<<B>Select the sequence and render</B><BR/><FONT POINT-SIZE="11">Verify the approved prompt before generation</FONT>>];
+  inspect [label=<<B>Review both reading profiles</B><BR/><FONT POINT-SIZE="11">Blind inventory · passage · cited facts in the image</FONT>>, fillcolor="#e9f7ee", color="#6b9984"];
+  export [label=<<B>Export verified EPUBs</B><BR/><FONT POINT-SIZE="11">Color and BOOX</FONT>>, fillcolor="#e6eef9", color="#7496c2"];
+  {rank=same; selection; recall;}
+  {rank=same; audit; repair;}
+  {node [group=spine]; corpus; selection; draft; audit; generate; inspect; export;}
+  corpus -> selection -> draft -> audit;
+  corpus -> recall [style=dashed];
+  audit -> repair [label="Context issue"];
+  repair -> audit [label="Recheck"];
+  audit -> generate [label="Approved"];
+  generate -> inspect;
+  inspect -> export [label="Approved"];
 }

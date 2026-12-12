@@ -162,7 +162,7 @@ def _add_usage(first, second):
     return total
 
 
-def structured(key, model, instructions, input, schema, *, cache_key=None, cache_options=None):
+def structured(key, model, instructions, input, schema, *, cache_key=None, cache_options=None, max_output_tokens=None):
     """Generate a strict JSON object with the Responses API."""
     payload = {
         "model": model,
@@ -175,6 +175,8 @@ def structured(key, model, instructions, input, schema, *, cache_key=None, cache
         payload["prompt_cache_key"] = cache_key
     if cache_options is not None:
         payload["prompt_cache_options"] = cache_options
+    if max_output_tokens is not None:
+        payload["max_output_tokens"] = max_output_tokens
     body = _post("responses", key, payload, timeout=75)
     metadata = _metadata(body)
     if body.get("status") != "completed":

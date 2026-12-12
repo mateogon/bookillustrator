@@ -17,7 +17,7 @@ from book_illustrator.coleccion import PUBLIC_SELECTION, atomic_write, encode, p
 from book_illustrator.costos_coleccion import priced_image
 from book_illustrator.muestras import public_sample_version
 from book_illustrator.produccion_imagen import public_scene, selection_context, verified_image, verify_pick
-from book_illustrator.render_prompt import make_public_prompt
+from book_illustrator.render_prompt import make_public_prompt, require_audited_prompt
 from book_illustrator.pacing import MAX_GAP, MIN_GAP
 
 
@@ -191,11 +191,14 @@ def review_files(folder, slug, source_hash, scene, row):
     if (record["binding"] != expected or record["edition"] != slug or record["cut"] != scene["id"] or
             record["status"] != row["status"]):
         raise ValueError(f"{slug}/{scene['id']}: dictamen de otra escena.")
-    accepted = visual.accepted(record["decision"]) and record["quote_found"] is True
+    accepted = visual.review_passes(scene, record)
     if accepted != (row["status"] == "approved"):
         raise ValueError(f"{slug}/{scene['id']}: estado del dictamen incompatible.")
     stages = record["receipts"]
-    if set(stages) not in ({"blind", "review"}, {"blind", "review", "citation"}):
+    required = {"blind", "review"}
+    if scene.get("scene_context"):
+        required.add("context_pixels")
+    if set(stages) not in (required, required | {"citation"}):
         raise ValueError(f"{slug}/{scene['id']}: faltan recibos del dictamen.")
     files = [(review, digest(review.read_bytes())), (path, scene["sha256"])]
     for name, sha in stages.items():
@@ -228,7 +231,7 @@ def load_base(edition):
 
 def plan_for(edition, marker, directory, raw, approved, reviewed):
     slug = edition["id"]
-    result, ctx = selection_context(directory)
+    result, ctx = selection_context(directory, edition=edition)
     if read(directory / "corpus.json")["source_sha256"] != edition["sha256"]:
         raise ValueError(f"{slug}: corpus de otra fuente.")
     paragraphs = {r["id"]: r for r in ctx["paragraphs"]}
@@ -271,6 +274,7 @@ def render_trial(folder, edition, version, trial, paragraph, client):
     pick, pid = trial["pick"], trial["cut"]
     name = pid + ".png"
     prompt = make_public_prompt(edition["work_id"], pick, version=version)
+    require_audited_prompt(pick, prompt)
     jobs = {name: prompt}
     if digest(prompt.encode()) != trial["prompt_sha256"]:
         raise ValueError(f"{pid}: cambió el prompt fijado.")
@@ -305,9 +309,12 @@ def audit_trial(folder, edition, source, scene, client):
     else:
         try:
             entry = {"id": edition["id"], "source_sha256": edition["sha256"]}
-            _, status = visual.review_scene(client(), folder, entry, source, scene)
+            _, status = visual.review_scene(
+                client(), folder, entry, source, scene,
+                corpus_path=PUBLIC_SELECTION / edition["id"] / "corpus.json",
+            )
         except Exception as exc:
-            stages = [read(p) for p in target.parent.glob("*.json") if p.stem in {"blind", "review", "citation"}]
+            stages = [read(p) for p in target.parent.glob("*.json") if p.stem in {"blind", "review", "context_pixels", "citation"}]
             if not any(row["status"] in {"unconfirmed", "rate_limited"} for row in stages):
                 raise
             return None, {"status": "auditoria_sin_dictamen", "error_type": type(exc).__name__,
@@ -350,7 +357,7 @@ def costs(folder, outcomes):
     audit_count, seen = 0, set()
     folders = {row["visual_receipts"] for row in outcomes if "visual_receipts" in row}
     for relative in sorted(folders):
-        for rank in ("blind", "review", "citation"):
+        for rank in ("blind", "review", "context_pixels", "citation"):
             path = Path(relative) / (rank + ".json")
             if (folder / path).is_file():
                 row = read(safe_file(folder, path))

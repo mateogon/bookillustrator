@@ -23,6 +23,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
     commands.add_parser("catalog", help="List supported edition IDs.")
     commands.add_parser("prepare", help="Extract the narrative and preserve its EPUB anchors.")
+    commands.add_parser("recall", help="Find cited mentions up to a reading position, offline.")
     commands.add_parser("select", help="Find cuts and audit text-backed scene descriptions.")
     commands.add_parser("sample", help="Generate the first approved illustration.")
     commands.add_parser("generate", help="Generate the remaining approved illustrations.")
@@ -53,6 +54,11 @@ def main():
         return
 
     stage.add_argument("edition", help="Edition ID from the catalog command.")
+    if command == "recall":
+        stage.add_argument("name", help="Literal name or phrase to find.")
+        stage.add_argument("--through", required=True, metavar="PARAGRAPH[:COUNT]",
+                           help="Last paragraph read, optionally limited to its first COUNT characters.")
+        stage.add_argument("--limit", type=int, default=5, help="Maximum passages to print (1–20).")
     if command in {"select", "generate"}:
         stage.add_argument("--workers", type=int, choices=range(1, 33), metavar="1–32",
                            default=8 if command == "select" else 12)
@@ -72,6 +78,20 @@ def main():
     if args.edition not in catalog:
         stage.error("Unknown edition ID. Run the catalog command to list them.")
     edition = catalog[args.edition]
+    if command == "recall":
+        from book_illustrator.coleccion import build_public
+        from book_illustrator.recall import recall
+
+        corpus = build_public(edition, public_source(edition))
+        try:
+            hits = recall(corpus["paragraphs"], args.name, args.through, args.limit)
+        except ValueError as exc:
+            stage.error(str(exc))
+        for pid, passage in hits:
+            print(f"[{pid}] {passage}")
+        if not hits:
+            print("No matching passage up to this position.")
+        return
     if command in {"prepare", "select"}:
         entry = prepare_public(args.edition)
         print(f"{args.edition}: {entry['units']} narrative units, {entry['page_count']} virtual pages", flush=True)
@@ -79,7 +99,7 @@ def main():
             from book_illustrator.seleccion import run
 
             run(args.edition, None if args.cache_only else api_key(), args.workers,
-                content_mode=True, output=PUBLIC_SELECTION, interval=args.interval, prospective=True)
+                content_mode=True, output=PUBLIC_SELECTION, interval=args.interval, prospective=True, edition=edition)
         return
     public_source(edition)
     if command == "sample":

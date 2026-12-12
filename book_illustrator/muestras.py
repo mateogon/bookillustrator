@@ -8,14 +8,14 @@ from book_illustrator.coleccion import LOCAL_SELECTION, PUBLIC_SELECTION, atomic
 from book_illustrator.epub import eink_jpeg
 from book_illustrator.imagenes import IMAGE_OPTIONS, image_attempts_by_cut, png_sha256, run, terminal_content_failure
 from book_illustrator.render_prompt import (
-    DEFAULT_STYLE, PROMPT_VERSION, PUBLIC_COMPOSITION_VERSION, PUBLIC_PROMPT_VERSION,
-    PUBLIC_STYLES, make_prompt, make_public_prompt,
+    DEFAULT_STYLE, PUBLIC_COMPOSITION_VERSION, PUBLIC_PROMPT_VERSION, PUBLIC_SCENE_PROMPT_VERSION,
+    PUBLIC_STYLES, SCENE_FIELDS, production_prompt, prompt_version as card_prompt_version,
 )
 from book_illustrator.seleccion import PROSPECTIVE_VERSION, citation_check
 from book_illustrator.runtime import read_json
 
 # These art directions carry over after the reader approves the samples.
-def public_sample_version(output, slug):
+def public_sample_version(output, slug, *, default=PUBLIC_COMPOSITION_VERSION):
     pins = output / "versiones.json"
     bound = read_json(pins) if pins.is_file() else {}
     manifest = output / "manifest.json"
@@ -29,7 +29,7 @@ def public_sample_version(output, slug):
     pinned = bound.get(slug)
     if receipt and pinned and old != pinned:
         raise ValueError(f"{slug}: el manifiesto y la versión reservada difieren.")
-    return pinned or old or PUBLIC_COMPOSITION_VERSION
+    return pinned or old or default
 
 
 def sample_info(slug, number, *, collection=LOCAL_SELECTION, edition=None, prompt_version=None):
@@ -46,6 +46,7 @@ def sample_info(slug, number, *, collection=LOCAL_SELECTION, edition=None, promp
     pick = min(variant["picks"], key=lambda p: positions[p["id"]])
     if pick["status"] != "aprobada" or paragraphs[positions[pick["id"]]]["page"] != pick["page"]:
         raise ValueError(f"{slug}: la primera ficha no coincide con el corte aprobado.")
+    contextual = "scene_context" in pick or result.get("scene_context_version") is not None
     if result.get("reading_scope") != PROSPECTIVE_VERSION:
         raise ValueError(f"{slug}: se requiere una selección prospectiva.")
     valid, invalid = citation_check(pick["evidence"], {"position": positions, "paragraphs": paragraphs},
@@ -58,11 +59,20 @@ def sample_info(slug, number, *, collection=LOCAL_SELECTION, edition=None, promp
             raise ValueError(f"{slug}: fuente distinta de la edición admitida.")
         title, author = corpus["title"], corpus["author"]
         style, art = PUBLIC_STYLES[edition["work_id"]]
-        version = prompt_version or PUBLIC_PROMPT_VERSION
-        prompt = make_public_prompt(edition["work_id"], pick, version=version)
+        default = PUBLIC_SCENE_PROMPT_VERSION if contextual else PUBLIC_COMPOSITION_VERSION
+        version = prompt_version or public_sample_version(collection / "muestras", slug, default=default)
     else:
         title, author, style = corpus["title"], corpus["author"], "Graphite and gray wash"
-        art, version, prompt = DEFAULT_STYLE, PROMPT_VERSION, make_prompt(slug, pick)
+        art, version = DEFAULT_STYLE, card_prompt_version(pick)
+    prompt = production_prompt(slug, edition, pick, version=version)
+    if contextual:
+        from book_illustrator.coleccion_epub import review_anchors
+        from book_illustrator.produccion_imagen import selection_context, verify_decisions, verify_pick
+
+        _, ctx = selection_context(folder, edition=edition)
+        verify_pick(ctx, pick)
+        verify_decisions(folder / "contenido", ctx, pick, prompt)
+        review_anchors(corpus, {pick["id"]})
     return {
         "number": number, "slug": slug, "title": title, "author": author, "style": style,
         "art_direction": art, "prompt_version": version,
@@ -70,6 +80,7 @@ def sample_info(slug, number, *, collection=LOCAL_SELECTION, edition=None, promp
         "cut": pick["id"], "page": pick["page"], "picks": len(variant["picks"]), "pages": result["pages"],
         "draft_call": pick["draft_call"], "decision_call": pick["decision_call"],
         "version": pick["version"], "corpus_sha256": result["corpus_sha256"],
+        **{key: pick[key] for key in SCENE_FIELDS if key in pick},
         "image": f"color/{slug}.png", "eink_image": f"boox/{slug}.jpg",
     }, prompt
 
@@ -93,10 +104,10 @@ def publish(selected, *, collection, books, output):
     versions = read_json(versions_path) if versions_path.is_file() else {}
     for number, slug in enumerate(books, 1):
         if slug in selected:
-            if catalog:
-                versions[slug] = public_sample_version(output, slug)
             entry, prompt = sample_info(slug, number, collection=collection, edition=catalog.get(slug),
-                                        prompt_version=versions.get(slug))
+                                        prompt_version=public_sample_version(output, slug, default=None) if catalog else None)
+            if catalog:
+                versions[slug] = entry["prompt_version"]
             entries[slug] = entry
             jobs[f"{slug}.png"] = prompt
     if catalog:
